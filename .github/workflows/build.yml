@@ -72,6 +72,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
               <application
                   android:label="Đảo Động"
                   android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
@@ -143,7 +144,7 @@ jobs:
 
               private fun dp(v: Int): Int = (v * density).toInt()
 
-              fun show(title: String, text: String, holdMs: Long = 3500L) {
+              fun show(title: String, text: String, holdMs: Long = 3500L): String {
                   hideNow()
                   val g = gen
                   val screenW = ctx.resources.displayMetrics.widthPixels
@@ -154,6 +155,7 @@ jobs:
 
                   val shape = GradientDrawable()
                   shape.setColor(Color.BLACK)
+                  shape.setStroke(dp(1), Color.parseColor("#88FFFFFF"))
                   shape.cornerRadius = pillH / 2f
                   bg = shape
 
@@ -214,8 +216,8 @@ jobs:
 
                   try {
                       wm.addView(frame, p)
-                  } catch (e: Exception) {
-                      return
+                  } catch (e: Throwable) {
+                      return "LOI addView: " + e.javaClass.simpleName + " - " + e.message
                   }
                   root = frame
                   content = box
@@ -228,6 +230,7 @@ jobs:
                           }
                       }, holdMs)
                   }
+                  return "OK (da them cua so, rong " + pillW + "px, cao " + pillH + "px)"
               }
 
               private fun animateTo(
@@ -288,10 +291,16 @@ jobs:
           package com.dao.dong
 
           import android.app.Notification
+          import android.bluetooth.BluetoothDevice
           import android.content.BroadcastReceiver
+          import android.content.ComponentName
           import android.content.Context
           import android.content.Intent
           import android.content.IntentFilter
+          import android.media.AudioManager
+          import android.media.MediaMetadata
+          import android.media.session.MediaController
+          import android.media.session.MediaSessionManager
           import android.os.BatteryManager
           import android.os.Build
           import android.provider.Settings
@@ -301,28 +310,114 @@ jobs:
           class NotifService : NotificationListenerService() {
               private var island: Island? = null
               private var receiver: BroadcastReceiver? = null
+              private var sessMgr: MediaSessionManager? = null
+              private var controllers: List<MediaController> = emptyList()
+              private var lastTrack: String = ""
+
+              private val mediaCb = object : MediaController.Callback() {
+                  override fun onMetadataChanged(metadata: MediaMetadata?) {
+                      if (metadata == null) return
+                      val t = metadata.getString(MediaMetadata.METADATA_KEY_TITLE) ?: return
+                      val a = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
+                      if (t == lastTrack) return
+                      lastTrack = t
+                      go("♪ " + t, a)
+                  }
+              }
+
+              private val sessListener =
+                  MediaSessionManager.OnActiveSessionsChangedListener { list -> bindSessions(list) }
+
+              private fun bindSessions(list: List<MediaController>?) {
+                  for (c in controllers) {
+                      try {
+                          c.unregisterCallback(mediaCb)
+                      } catch (e: Throwable) {
+                      }
+                  }
+                  controllers = list ?: emptyList()
+                  for (c in controllers) {
+                      try {
+                          c.registerCallback(mediaCb)
+                      } catch (e: Throwable) {
+                      }
+                  }
+              }
+
+              private fun go(title: String, sub: String) {
+                  if (!Settings.canDrawOverlays(this)) return
+                  if (island == null) island = Island(this)
+                  island?.show(title, sub)
+              }
+
+              @Suppress("DEPRECATION")
+              private fun btName(i: Intent): String {
+                  return try {
+                      val d: BluetoothDevice? = if (Build.VERSION.SDK_INT >= 33) {
+                          i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                      } else {
+                          i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                      }
+                      d?.name ?: "thiết bị"
+                  } catch (e: Throwable) {
+                      "thiết bị"
+                  }
+              }
 
               override fun onListenerConnected() {
                   super.onListenerConnected()
                   island = Island(this)
+
                   val r = object : BroadcastReceiver() {
                       override fun onReceive(c: Context, i: Intent) {
-                          if (!Settings.canDrawOverlays(c)) return
-                          val b = c.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-                          val lv = b?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-                          val sc = b?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-                          val pct = if (lv >= 0 && sc > 0) lv * 100 / sc else -1
-                          val sub = if (pct >= 0) "Pin " + pct + "%" else ""
-                          island?.show("Đang sạc", sub)
+                          val act = i.action ?: return
+                          if (act == Intent.ACTION_POWER_CONNECTED) {
+                              val b = c.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                              val lv = b?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                              val sc = b?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+                              val pct = if (lv >= 0 && sc > 0) lv * 100 / sc else -1
+                              go("Đang sạc", if (pct >= 0) "Pin " + pct + "%" else "")
+                          } else if (act == Intent.ACTION_POWER_DISCONNECTED) {
+                              go("Đã rút sạc", "")
+                          } else if (act == BluetoothDevice.ACTION_ACL_CONNECTED) {
+                              go("Bluetooth", "Đã kết nối " + btName(i))
+                          } else if (act == BluetoothDevice.ACTION_ACL_DISCONNECTED) {
+                              go("Bluetooth", "Đã ngắt kết nối " + btName(i))
+                          } else if (act == AudioManager.RINGER_MODE_CHANGED_ACTION) {
+                              val am = c.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                              val m = am.ringerMode
+                              val s = if (m == AudioManager.RINGER_MODE_SILENT) "Im lặng"
+                              else if (m == AudioManager.RINGER_MODE_VIBRATE) "Rung"
+                              else "Chuông"
+                              go("Chế độ chuông", s)
+                          } else if (act == Intent.ACTION_AIRPLANE_MODE_CHANGED) {
+                              val on = i.getBooleanExtra("state", false)
+                              go("Chế độ máy bay", if (on) "Đã bật" else "Đã tắt")
+                          }
                       }
                   }
-                  val f = IntentFilter(Intent.ACTION_POWER_CONNECTED)
+                  val f = IntentFilter()
+                  f.addAction(Intent.ACTION_POWER_CONNECTED)
+                  f.addAction(Intent.ACTION_POWER_DISCONNECTED)
+                  f.addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+                  f.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+                  f.addAction(AudioManager.RINGER_MODE_CHANGED_ACTION)
+                  f.addAction(Intent.ACTION_AIRPLANE_MODE_CHANGED)
                   if (Build.VERSION.SDK_INT >= 33) {
                       registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED)
                   } else {
                       registerReceiver(r, f)
                   }
                   receiver = r
+
+                  try {
+                      val m = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+                      sessMgr = m
+                      val cn = ComponentName(this, NotifService::class.java)
+                      m.addOnActiveSessionsChangedListener(sessListener, cn)
+                      bindSessions(m.getActiveSessions(cn))
+                  } catch (e: Throwable) {
+                  }
               }
 
               override fun onListenerDisconnected() {
@@ -335,6 +430,11 @@ jobs:
                       }
                   }
                   receiver = null
+                  try {
+                      sessMgr?.removeOnActiveSessionsChangedListener(sessListener)
+                  } catch (e: Throwable) {
+                  }
+                  bindSessions(null)
                   island?.hideNow()
               }
 
@@ -343,14 +443,12 @@ jobs:
                   val n = sbn.notification ?: return
                   if (sbn.isOngoing) return
                   if ((n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
-                  if (!Settings.canDrawOverlays(this)) return
                   val ex = n.extras ?: return
                   var title = ex.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
                   val text = ex.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
                   if (title.isBlank() && text.isBlank()) return
                   if (title.isBlank()) title = appName(sbn.packageName)
-                  if (island == null) island = Island(this)
-                  island?.show(title, text)
+                  go(title, text)
               }
 
               private fun appName(pkg: String): String {
@@ -366,19 +464,22 @@ jobs:
           cat > app/src/main/java/com/dao/dong/MainActivity.kt <<'EOF'
           package com.dao.dong
 
+          import android.Manifest
           import android.app.Activity
           import android.content.Intent
           import android.net.Uri
+          import android.os.Build
           import android.os.Bundle
           import android.provider.Settings
           import android.widget.Button
           import android.widget.LinearLayout
           import android.widget.ScrollView
           import android.widget.TextView
-          import android.widget.Toast
 
           class MainActivity : Activity() {
               private var island: Island? = null
+              private var status: TextView? = null
+              private var lastResult: String = "chưa thử"
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -390,7 +491,7 @@ jobs:
                   box.setPadding(pad, pad * 3, pad, pad)
 
                   val tv = TextView(this)
-                  tv.text = "Đảo Động\n\nLàm theo 3 bước dưới đây. Sau khi xong, mỗi khi có thông báo mới hoặc khi cắm sạc, một viên thuốc đen sẽ bung ra ở đỉnh màn hình."
+                  tv.text = "Đảo Động\n\nLàm theo các bước dưới đây. Sau khi xong, đảo sẽ hiện khi có thông báo, đổi bài nhạc, cắm hoặc rút sạc, kết nối Bluetooth, đổi chế độ chuông và chế độ máy bay."
                   tv.textSize = 16f
                   box.addView(tv)
 
@@ -407,15 +508,42 @@ jobs:
                   })
                   box.addView(button("3. Thử hiệu ứng") {
                       if (Settings.canDrawOverlays(this)) {
-                          island?.show("Tin nhắn mới", "Hẹn 7 giờ tối nay nhé!")
+                          lastResult = island?.show("Tin nhắn mới", "Hẹn 7 giờ tối nay nhé!", 5000L) ?: "island null"
                       } else {
-                          Toast.makeText(this, "Bạn cần cấp quyền ở bước 1 trước", Toast.LENGTH_LONG).show()
+                          lastResult = "Chưa có quyền hiển thị trên ứng dụng khác"
+                      }
+                      refresh()
+                  })
+                  box.addView(button("4. Cấp quyền Bluetooth (để hiện tên thiết bị)") {
+                      if (Build.VERSION.SDK_INT >= 31) {
+                          requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 1)
                       }
                   })
+
+                  val st = TextView(this)
+                  st.textSize = 15f
+                  st.setPadding(0, pad, 0, 0)
+                  status = st
+                  box.addView(st)
 
                   val sv = ScrollView(this)
                   sv.addView(box)
                   setContentView(sv)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun refresh() {
+                  val ov = Settings.canDrawOverlays(this)
+                  val en = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: ""
+                  val ls = en.contains(packageName)
+                  status?.text = "Quyền hiển thị trên ứng dụng khác: " + (if (ov) "BẬT" else "TẮT") +
+                      "\nQuyền đọc thông báo: " + (if (ls) "BẬT" else "TẮT") +
+                      "\nAndroid: " + android.os.Build.VERSION.SDK_INT +
+                      "\nKết quả thử: " + lastResult
               }
 
               private fun button(label: String, onClick: () -> Unit): Button {
