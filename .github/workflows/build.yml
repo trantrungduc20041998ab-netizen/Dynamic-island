@@ -1,7 +1,7 @@
-package com.example.xiaomidynamicisland
+package com.example.island
 
-import android.animation.ValueAnimator
-import android.annotation.SuppressLint
+import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -11,7 +11,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.res.Configuration
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.media.AudioManager
 import android.media.MediaMetadata
@@ -26,470 +27,807 @@ import android.os.IBinder
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
-import android.view.GestureDetector
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyManager
 import android.view.Gravity
-import android.view.LayoutInflater
-import android.view.MotionEvent
-import android.view.Surface
-import android.view.View
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.TextView
-import android.widget.Toast
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.NotificationCompat
-import kotlin.math.abs
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.savedstate.SavedStateRegistry
+import androidx.savedstate.SavedStateRegistryController
+import androidx.savedstate.SavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import androidx.compose.ui.platform.ComposeView
 
-data class IslandActivityItem(
-    val id: String,
-    val title: String,
-    val subtext: String = "",
-    val progress: Int? = null,
-    val maxProgress: Int = 100,
-    val contentIntent: PendingIntent? = null,
-    val isMedia: Boolean = false
+enum class IslandMode {
+    COMPACT,
+    EXPANDED,
+    HIDDEN_TEMP
+}
+
+enum class ActivityKind {
+    IDLE,
+    LIVE_ACTIVITY,
+    MEDIA_CONTROL,
+    CALL_STATUS,
+    SYSTEM_ALERT
+}
+
+enum class CallUiState {
+    NONE,
+    RINGING,
+    OFFHOOK
+}
+
+data class IslandPayload(
+    val kind: ActivityKind = ActivityKind.IDLE,
+    val title: String = "Sẵn sàng",
+    val subtitle: String = "Chạm giữ để điều khiển nhanh",
+    val progress: Float? = null,
+    val isPlayingMedia: Boolean = false,
+    val albumArt: Bitmap? = null,
+    val callState: CallUiState = CallUiState.NONE,
+    val callerInfo: String = "",
+    val cameraInUse: Boolean = false,
+    val micInUse: Boolean = false,
+    val launchIntent: PendingIntent? = null
 )
 
-class MainActivity : AppCompatActivity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+object IslandRepository {
+    var mode by mutableStateOf(IslandMode.COMPACT)
+    var payload by mutableStateOf(IslandPayload())
+    var batteryPercent by mutableIntStateOf(100)
+    var isCharging by mutableStateOf(false)
 
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(50, 100, 50, 50)
+    var topOffsetDp by mutableFloatStateOf(12f)
+    var compactWidthDp by mutableFloatStateOf(132f)
+    var compactHeightDp by mutableFloatStateOf(36f)
+    var cornerRadiusDp by mutableFloatStateOf(24f)
+
+    var onTogglePlayPause: (() -> Unit)? = null
+    var onSkipNext: (() -> Unit)? = null
+    var onSkipPrevious: (() -> Unit)? = null
+
+    fun updateFromNotification(
+        title: String,
+        subtitle: String,
+        progress: Float?,
+        intent: PendingIntent?
+    ) {
+        if (payload.callState != CallUiState.NONE) return
+        mode = IslandMode.COMPACT
+        payload = payload.copy(
+            kind = if (progress != null) ActivityKind.LIVE_ACTIVITY else ActivityKind.SYSTEM_ALERT,
+            title = title,
+            subtitle = subtitle,
+            progress = progress,
+            launchIntent = intent
+        )
+    }
+
+    fun updateMedia(
+        trackTitle: String,
+        artist: String,
+        isPlaying: Boolean,
+        artwork: Bitmap?,
+        onPlayPause: () -> Unit,
+        onNext: () -> Unit,
+        onPrevious: () -> Unit
+    ) {
+        onTogglePlayPause = onPlayPause
+        onSkipNext = onNext
+        onSkipPrevious = onPrevious
+
+        if (payload.callState != CallUiState.NONE) return
+
+        payload = payload.copy(
+            kind = ActivityKind.MEDIA_CONTROL,
+            title = trackTitle.ifBlank { "Đang phát nhạc" },
+            subtitle = artist.ifBlank { "Trình phát đa phương tiện" },
+            isPlayingMedia = isPlaying,
+            albumArt = artwork
+        )
+        if (mode == IslandMode.HIDDEN_TEMP && isPlaying) {
+            mode = IslandMode.COMPACT
         }
+    }
 
-        val btnOverlay = Button(this).apply {
-            text = "1. Cấp quyền Hiển thị trên ứng dụng khác"
-            setOnClickListener {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
+    fun updateCallState(state: CallUiState, incomingNumber: String = "") {
+        when (state) {
+            CallUiState.NONE -> {
+                payload = payload.copy(
+                    callState = CallUiState.NONE,
+                    callerInfo = "",
+                    kind = if (payload.isPlayingMedia) ActivityKind.MEDIA_CONTROL else ActivityKind.IDLE
+                )
+            }
+            CallUiState.RINGING -> {
+                mode = IslandMode.EXPANDED
+                payload = payload.copy(
+                    kind = ActivityKind.CALL_STATUS,
+                    callState = CallUiState.RINGING,
+                    callerInfo = incomingNumber.ifBlank { "Cuộc gọi đến" },
+                    title = "Cuộc gọi đến",
+                    subtitle = incomingNumber.ifBlank { "Số ẩn hoặc chưa lưu" }
+                )
+            }
+            CallUiState.OFFHOOK -> {
+                mode = IslandMode.COMPACT
+                payload = payload.copy(
+                    kind = ActivityKind.CALL_STATUS,
+                    callState = CallUiState.OFFHOOK,
+                    callerInfo = incomingNumber.ifBlank { "Đang đàm thoại" },
+                    title = "Đang đàm thoại",
+                    subtitle = incomingNumber.ifBlank { "Cuộc gọi đang hoạt động" }
                 )
             }
         }
+    }
 
-        val btnNotif = Button(this).apply {
-            text = "2. Cấp quyền Đọc thông báo"
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-            }
+    fun toggleExpand() {
+        mode = when (mode) {
+            IslandMode.COMPACT -> IslandMode.EXPANDED
+            IslandMode.EXPANDED -> IslandMode.COMPACT
+            IslandMode.HIDDEN_TEMP -> IslandMode.COMPACT
         }
+    }
 
-        val btnStart = Button(this).apply {
-            text = "3. Bật Dynamic Island"
-            setOnClickListener {
-                if (Settings.canDrawOverlays(this@MainActivity)) {
-                    startForegroundService(Intent(this@MainActivity, IslandService::class.java))
-                    Toast.makeText(this@MainActivity, "Đã bật Dynamic Island!", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this@MainActivity, "Hãy cấp quyền số 1 trước!", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-
-        layout.addView(btnOverlay)
-        layout.addView(btnNotif)
-        layout.addView(btnStart)
-        setContentView(layout)
+    fun dismissOrStash() {
+        mode = IslandMode.HIDDEN_TEMP
     }
 }
 
-class IslandService : Service() {
-    private lateinit var windowManager: WindowManager
-    private lateinit var islandView: View
-    private lateinit var islandContainer: LinearLayout
-    private lateinit var islandIcon: ImageView
-    private lateinit var islandText: TextView
-    private lateinit var islandSubtext: TextView
-    private lateinit var islandProgress: ProgressBar
-    private lateinit var islandControls: View
-    private lateinit var gestureDetector: GestureDetector
+class IslandNotificationListener : NotificationListenerService() {
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        val notification = sbn?.notification ?: return
+        val extras = notification.extras
 
-    private val activeItems = mutableListOf<IslandActivityItem>()
-    private var currentIndex = 0
-    private var activeMediaController: MediaController? = null
-    private var isExpanded = false
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: return
+        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
 
-    // Đổi thành false nếu muốn viên thuốc vẫn hiện khi xoay ngang
-    private var hideWhenLandscape = true
-    private var isLandscape = false
+        val maxProgress = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
+        val currentProgress = extras.getInt(Notification.EXTRA_PROGRESS, 0)
+        val indeterminate = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
 
-    private val eventReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            val action = intent?.action ?: return
-            when (action) {
-                "DYNAMIC_ISLAND_UPDATE" -> {
-                    val id = intent.getStringExtra("id") ?: "default_notif"
-                    val title = intent.getStringExtra("title") ?: ""
-                    val text = intent.getStringExtra("text") ?: ""
-                    val hasProgress = intent.getBooleanExtra("has_progress", false)
-                    val progress = if (hasProgress) intent.getIntExtra("progress", 0) else null
-                    val maxProgress = intent.getIntExtra("max_progress", 100)
-                    val pendingIntent: PendingIntent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra("content_intent", PendingIntent::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        intent.getParcelableExtra("content_intent")
-                    }
+        val normalizedProgress = when {
+            maxProgress > 0 && !indeterminate ->
+                (currentProgress.toFloat() / maxProgress.toFloat()).coerceIn(0f, 1f)
+            else -> null
+        }
 
-                    if (title.isNotEmpty() || text.isNotEmpty()) {
-                        upsertActivity(
-                            IslandActivityItem(
-                                id = id,
-                                title = title,
-                                subtext = text,
-                                progress = progress,
-                                maxProgress = maxProgress,
-                                contentIntent = pendingIntent
-                            )
-                        )
-                        bindMediaController()
-                    }
-                }
+        IslandRepository.updateFromNotification(
+            title = title,
+            subtitle = text.ifEmpty { sbn.packageName },
+            progress = normalizedProgress,
+            intent = notification.contentIntent
+        )
+    }
+}
 
-                Intent.ACTION_POWER_CONNECTED -> {
-                    val level = getBatteryPercentage()
-                    upsertActivity(
-                        IslandActivityItem(
-                            id = "system_power",
-                            title = "Đang sạc ($level%)",
-                            subtext = "Đã kết nối nguồn điện"
-                        )
-                    )
-                }
+class MediaSessionTracker(private val context: Context) {
+    private val sessionManager =
+        context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+    private val listenerComponent =
+        ComponentName(context, IslandNotificationListener::class.java)
 
-                Intent.ACTION_POWER_DISCONNECTED -> {
-                    val level = getBatteryPercentage()
-                    upsertActivity(
-                        IslandActivityItem(
-                            id = "system_power",
-                            title = "Đã ngắt sạc ($level%)",
-                            subtext = "Đang dùng pin"
-                        )
-                    )
-                }
+    private var activeController: MediaController? = null
 
-                Intent.ACTION_AIRPLANE_MODE_CHANGED -> {
-                    val isAirplaneOn = Settings.Global.getInt(
-                        contentResolver,
-                        Settings.Global.AIRPLANE_MODE_ON,
-                        0
-                    ) == 1
-                    upsertActivity(
-                        IslandActivityItem(
-                            id = "system_airplane",
-                            title = if (isAirplaneOn) "Chế độ máy bay: Bật" else "Chế độ máy bay: Tắt",
-                            subtext = "Trạng thái kết nối mạng"
-                        )
-                    )
-                }
+    private val sessionsChangedListener =
+        MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+            bindToTopController(controllers)
+        }
 
-                AudioManager.RINGER_MODE_CHANGED_ACTION -> {
-                    val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
-                    val modeText = when (audioManager.ringerMode) {
-                        AudioManager.RINGER_MODE_SILENT -> "Im lặng"
-                        AudioManager.RINGER_MODE_VIBRATE -> "Rung"
-                        else -> "Chuông"
-                    }
-                    upsertActivity(
-                        IslandActivityItem(
-                            id = "system_ringer",
-                            title = "Chế độ âm thanh: $modeText",
-                            subtext = "Cảnh báo hệ thống"
-                        )
-                    )
-                }
+    private val controllerCallback = object : MediaController.Callback() {
+        override fun onMetadataChanged(metadata: MediaMetadata?) {
+            pushCurrentState()
+        }
+
+        override fun onPlaybackStateChanged(state: PlaybackState?) {
+            pushCurrentState()
+        }
+    }
+
+    fun start() {
+        runCatching {
+            sessionManager.addOnActiveSessionsChangedListener(sessionsChangedListener, listenerComponent)
+            bindToTopController(sessionManager.getActiveSessions(listenerComponent))
+        }
+    }
+
+    fun stop() {
+        runCatching {
+            sessionManager.removeOnActiveSessionsChangedListener(sessionsChangedListener)
+            activeController?.unregisterCallback(controllerCallback)
+            activeController = null
+        }
+    }
+
+    private fun bindToTopController(controllers: List<MediaController>?) {
+        activeController?.unregisterCallback(controllerCallback)
+        val top = controllers?.firstOrNull { controller ->
+            val state = controller.playbackState?.state
+            state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_PAUSED
+        } ?: controllers?.firstOrNull()
+
+        activeController = top
+        top?.registerCallback(controllerCallback)
+        pushCurrentState()
+    }
+
+    private fun pushCurrentState() {
+        val controller = activeController
+        if (controller == null) {
+            if (IslandRepository.payload.callState == CallUiState.NONE) {
+                IslandRepository.payload = IslandRepository.payload.copy(isPlayingMedia = false)
+            }
+            return
+        }
+
+        val metadata = controller.metadata
+        val title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
+            ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+            ?: "Đang phát nhạc"
+        val artist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+            ?: metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+            ?: ""
+        val art = metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+
+        val isPlaying = controller.playbackState?.state == PlaybackState.STATE_PLAYING
+
+        IslandRepository.updateMedia(
+            trackTitle = title,
+            artist = artist,
+            isPlaying = isPlaying,
+            artwork = art,
+            onPlayPause = {
+                val tc = activeController?.transportControls ?: return@updateMedia
+                if (isPlaying) tc.pause() else tc.play()
+            },
+            onNext = {
+                activeController?.transportControls?.skipToNext()
+            },
+            onPrevious = {
+                activeController?.transportControls?.skipToPrevious()
+            }
+        )
+    }
+}
+
+class CallStateTracker(private val context: Context) {
+    private val telephonyManager =
+        context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+
+    private val callback: TelephonyCallback? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+            override fun onCallStateChanged(state: Int) {
+                applyState(state)
+            }
+        }
+    } else {
+        null
+    }
+
+    fun start() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && callback != null) {
+            runCatching {
+                telephonyManager.registerTelephonyCallback(context.mainExecutor, callback)
             }
         }
     }
 
-    @SuppressLint("ClickableViewAccessibility")
+    fun stop() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && callback != null) {
+            runCatching {
+                telephonyManager.unregisterTelephonyCallback(callback)
+            }
+        }
+    }
+
+    private fun applyState(state: Int) {
+        when (state) {
+            TelephonyManager.CALL_STATE_RINGING ->
+                IslandRepository.updateCallState(CallUiState.RINGING)
+            TelephonyManager.CALL_STATE_OFFHOOK ->
+                IslandRepository.updateCallState(CallUiState.OFFHOOK)
+            TelephonyManager.CALL_STATE_IDLE ->
+                IslandRepository.updateCallState(CallUiState.NONE)
+        }
+    }
+}
+
+class DynamicIslandService : Service() {
+    private lateinit var windowManager: WindowManager
+    private var composeView: ComposeView? = null
+    private val serviceLifecycleOwner = ServiceLifecycleOwner()
+
+    private lateinit var mediaTracker: MediaSessionTracker
+    private lateinit var callTracker: CallStateTracker
+
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+            if (level >= 0 && scale > 0) {
+                IslandRepository.batteryPercent = (level * 100) / scale
+            }
+            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            IslandRepository.isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
-        startForegroundServiceNotification()
+        serviceLifecycleOwner.onCreate()
+        serviceLifecycleOwner.onStart()
+        serviceLifecycleOwner.onResume()
 
+        startForegroundWithChannel()
+        registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        attachOverlay()
+
+        mediaTracker = MediaSessionTracker(this).also { it.start() }
+        callTracker = CallStateTracker(this).also { it.start() }
+    }
+
+    private fun attachOverlay() {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        islandView = LayoutInflater.from(this).inflate(R.layout.island_layout, null)
-        islandContainer = islandView.findViewById(R.id.island_container)
-        islandIcon = islandView.findViewById(R.id.island_icon)
-        islandText = islandView.findViewById(R.id.island_text)
-        islandSubtext = islandView.findViewById(R.id.island_subtext)
-        islandProgress = islandView.findViewById(R.id.island_progress)
-        islandControls = islandView.findViewById(R.id.island_controls)
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = 22
         }
 
-        setupGestures()
-        bindMediaControls()
-        windowManager.addView(islandView, params)
-        applyOrientationLayout(resources.configuration)
-
-        val filter = IntentFilter().apply {
-            addAction("DYNAMIC_ISLAND_UPDATE")
-            addAction(Intent.ACTION_POWER_CONNECTED)
-            addAction(Intent.ACTION_POWER_DISCONNECTED)
-            addAction(Intent.ACTION_AIRPLANE_MODE_CHANGED)
-            addAction(AudioManager.RINGER_MODE_CHANGED_ACTION)
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(eventReceiver, filter, RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(eventReceiver, filter)
-        }
-    }
-
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        applyOrientationLayout(newConfig)
-    }
-
-    private fun isCurrentlyLandscape(config: Configuration): Boolean {
-        if (config.orientation == Configuration.ORIENTATION_LANDSCAPE) return true
-        @Suppress("DEPRECATION")
-        val rot = windowManager.defaultDisplay?.rotation
-        return rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270
-    }
-
-    private fun applyOrientationLayout(config: Configuration) {
-        val landscapeNow = isCurrentlyLandscape(config)
-        isLandscape = landscapeNow
-
-        if (!::islandView.isInitialized) return
-
-        if (landscapeNow && hideWhenLandscape) {
-            islandView.visibility = View.GONE
-            return
-        }
-
-        islandView.visibility = View.VISIBLE
-        val params = islandView.layoutParams as? WindowManager.LayoutParams ?: return
-
-        if (landscapeNow) {
-            animateIsland(expand = false)
-            islandControls.visibility = View.GONE
-            params.y = 12
-        } else {
-            params.y = 22
-        }
-
-        try {
-            windowManager.updateViewLayout(islandView, params)
-        } catch (_: IllegalArgumentException) {
-        }
-    }
-
-    private fun setupGestures() {
-        gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                val item = activeItems.getOrNull(currentIndex)
-                try {
-                    item?.contentIntent?.send()
-                } catch (_: Exception) {
-                }
-                return true
-            }
-
-            override fun onLongPress(e: MotionEvent) {
-                toggleExpandedControls()
-            }
-
-            override fun onFling(
-                e1: MotionEvent?,
-                e2: MotionEvent,
-                velocityX: Float,
-                velocityY: Float
-            ): Boolean {
-                val startX = e1?.x ?: return false
-                val diffX = e2.x - startX
-                if (abs(diffX) > 90 && abs(velocityX) > 200) {
-                    if (activeItems.size > 1) {
-                        currentIndex = (currentIndex + 1) % activeItems.size
-                        renderCurrentItem()
-                    } else {
-                        animateIsland(expand = false)
-                        islandView.alpha = if (islandView.alpha < 0.8f) 1f else 0.25f
-                    }
-                    return true
-                }
-                return false
-            }
-        })
-
-        islandContainer.setOnTouchListener { _, event ->
-            gestureDetector.onTouchEvent(event)
-            true
-        }
-    }
-
-    private fun bindMediaControls() {
-        findViewById<Button>(R.id.btn_prev).setOnClickListener {
-            activeMediaController?.transportControls?.skipToPrevious()
-        }
-        findViewById<Button>(R.id.btn_play_pause).setOnClickListener {
-            val state = activeMediaController?.playbackState?.state
-            if (state == PlaybackState.STATE_PLAYING) {
-                activeMediaController?.transportControls?.pause()
-            } else {
-                activeMediaController?.transportControls?.play()
+        val view = ComposeView(this).apply {
+            setViewTreeLifecycleOwner(serviceLifecycleOwner)
+            setViewTreeSavedStateRegistryOwner(serviceLifecycleOwner)
+            setContent {
+                IslandOverlayView()
             }
         }
-        findViewById<Button>(R.id.btn_next).setOnClickListener {
-            activeMediaController?.transportControls?.skipToNext()
-        }
-        bindMediaController()
+
+        composeView = view
+        windowManager.addView(view, params)
     }
 
-    private fun bindMediaController() {
-        try {
-            val manager = getSystemService(MEDIA_SESSION_SERVICE) as MediaSessionManager
-            val listenerComponent = ComponentName(this, IslandNotificationListener::class.java)
-            val controllers = manager.getActiveSessions(listenerComponent)
-            activeMediaController = controllers.firstOrNull()
-            activeMediaController?.let { mc ->
-                val title = mc.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
-                val artist = mc.metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)
-                if (!title.isNullOrEmpty()) {
-                    upsertActivity(
-                        IslandActivityItem(
-                            id = "media_session",
-                            title = title,
-                            subtext = artist ?: "Đang phát nhạc",
-                            isMedia = true
-                        )
-                    )
-                }
-            }
-        } catch (_: SecurityException) {
-            // Chưa cấp quyền đọc thông báo
-        }
-    }
-
-    private fun upsertActivity(newItem: IslandActivityItem) {
-        if (isLandscape && hideWhenLandscape) {
-            islandView.visibility = View.GONE
-        } else {
-            islandView.visibility = View.VISIBLE
-        }
-        islandView.alpha = 1f
-        val existingIdx = activeItems.indexOfFirst { it.id == newItem.id }
-        if (existingIdx >= 0) {
-            activeItems[existingIdx] = newItem
-            currentIndex = existingIdx
-        } else {
-            if (activeItems.size >= 2) {
-                activeItems.removeAt(0)
-            }
-            activeItems.add(newItem)
-            currentIndex = activeItems.lastIndex
-        }
-        renderCurrentItem()
-    }
-
-    private fun renderCurrentItem() {
-        val item = activeItems.getOrNull(currentIndex) ?: return
-        islandText.text = item.title
-        if (item.subtext.isNotEmpty()) {
-            islandSubtext.visibility = View.VISIBLE
-            islandSubtext.text = item.subtext
-        } else {
-            islandSubtext.visibility = View.GONE
-        }
-
-        if (item.progress != null) {
-            islandProgress.visibility = View.VISIBLE
-            islandProgress.max = item.maxProgress.coerceAtLeast(1)
-            islandProgress.progress = item.progress
-        } else {
-            islandProgress.visibility = View.GONE
-        }
-    }
-
-    private fun toggleExpandedControls() {
-        val show = islandControls.visibility != View.VISIBLE
-        islandControls.visibility = if (show) View.VISIBLE else View.GONE
-        animateIsland(expand = show)
-    }
-
-    private fun animateIsland(expand: Boolean) {
-        isExpanded = expand
-        val startPad = islandContainer.paddingTop
-        val endPad = if (expand) 35 else 8
-        ValueAnimator.ofInt(startPad, endPad).apply {
-            duration = 250
-            addUpdateListener {
-                val v = it.animatedValue as Int
-                islandContainer.setPadding(40, v, 40, v)
-            }
-            start()
-        }
-        islandText.maxWidth = if (expand) 500 else 140
-    }
-
-    private fun getBatteryPercentage(): Int {
-        val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
-        return bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100)
-    }
-
-    private fun startForegroundServiceNotification() {
+    private fun startForegroundWithChannel() {
         val channelId = "dynamic_island_channel"
+        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             channelId,
             "Dynamic Island Service",
             NotificationManager.IMPORTANCE_LOW
         )
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-        val notification = NotificationCompat.Builder(this, channelId)
+        manager.createNotificationChannel(channel)
+
+        val notification = Notification.Builder(this, channelId)
             .setContentTitle("Dynamic Island đang chạy")
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build()
-        startForeground(1, notification)
+
+        startForeground(1001, notification)
     }
 
     override fun onDestroy() {
+        mediaTracker.stop()
+        callTracker.stop()
+        unregisterReceiver(batteryReceiver)
+        composeView?.let { runCatching { windowManager.removeView(it) } }
+        serviceLifecycleOwner.onPause()
+        serviceLifecycleOwner.onStop()
+        serviceLifecycleOwner.onDestroy()
         super.onDestroy()
-        unregisterReceiver(eventReceiver)
-        windowManager.removeView(islandView)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private class ServiceLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner {
+        private val registry = LifecycleRegistry(this)
+        private val controller = SavedStateRegistryController.create(this)
+
+        override val lifecycle: Lifecycle get() = registry
+        override val savedStateRegistry: SavedStateRegistry get() = controller.savedStateRegistry
+
+        fun onCreate() {
+            controller.performRestore(null)
+            registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+        }
+
+        fun onStart() = registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        fun onResume() = registry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        fun onPause() = registry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        fun onStop() = registry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        fun onDestroy() = registry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+    }
 }
 
-class IslandNotificationListener : NotificationListenerService() {
-    override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        val extras = sbn?.notification?.extras ?: return
-        if (sbn.packageName == packageName) return
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun IslandOverlayView() {
+    val context = LocalContext.current
+    val mode = IslandRepository.mode
+    val item = IslandRepository.payload
 
-        val title = extras.getString("android.title") ?: return
-        val text = extras.getCharSequence("android.text")?.toString() ?: ""
-        val progressMax = extras.getInt("android.progressMax", 0)
-        val progress = extras.getInt("android.progress", 0)
-        val hasProgress = progressMax > 0
+    if (mode == IslandMode.HIDDEN_TEMP) {
+        Box(
+            modifier = Modifier
+                .padding(top = IslandRepository.topOffsetDp.dp)
+                .width(48.dp)
+                .height(8.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.75f))
+                .combinedClickable(onClick = { IslandRepository.mode = IslandMode.COMPACT })
+        )
+        return
+    }
 
-        sendBroadcast(Intent("DYNAMIC_ISLAND_UPDATE").apply {
-            setPackage(packageName)
-            putExtra("id", sbn.packageName)
-            putExtra("title", title)
-            putExtra("text", text)
-            putExtra("has_progress", hasProgress)
-            putExtra("progress", progress)
-            putExtra("max_progress", if (hasProgress) progressMax else 100)
-            putExtra("content_intent", sbn.notification.contentIntent)
-        })
+    val containerWidth = when (mode) {
+        IslandMode.COMPACT -> if (item.progress != null || item.kind == ActivityKind.MEDIA_CONTROL) 240.dp else IslandRepository.compactWidthDp.dp
+        IslandMode.EXPANDED -> 340.dp
+        IslandMode.HIDDEN_TEMP -> 48.dp
+    }
+
+    val containerHeight = when (mode) {
+        IslandMode.COMPACT -> if (item.progress != null) 46.dp else IslandRepository.compactHeightDp.dp
+        IslandMode.EXPANDED -> 176.dp
+        IslandMode.HIDDEN_TEMP -> 8.dp
+    }
+
+    Box(
+        modifier = Modifier
+            .padding(top = IslandRepository.topOffsetDp.dp)
+            .width(containerWidth)
+            .height(containerHeight)
+            .animateContentSize(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioLowBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
+            .clip(RoundedCornerShape(IslandRepository.cornerRadiusDp.dp))
+            .background(Color.Black)
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures { _, dragAmount ->
+                    if (kotlin.math.abs(dragAmount) > 24f) {
+                        IslandRepository.dismissOrStash()
+                    }
+                }
+            }
+            .pointerInput(Unit) {
+                detectVerticalDragGestures { _, dragAmount ->
+                    if (dragAmount > 20f) {
+                        IslandRepository.mode = IslandMode.EXPANDED
+                    }
+                }
+            }
+            .combinedClickable(
+                onClick = { runCatching { item.launchIntent?.send() } },
+                onLongClick = { IslandRepository.toggleExpand() }
+            )
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        when (mode) {
+            IslandMode.COMPACT -> CompactIslandContent(
+                title = item.title,
+                progress = item.progress,
+                cameraInUse = item.cameraInUse,
+                micInUse = item.micInUse
+            )
+            IslandMode.EXPANDED -> ExpandedIslandContent(
+                context = context,
+                title = item.title,
+                subtitle = item.subtitle,
+                progress = item.progress,
+                isMedia = item.kind == ActivityKind.MEDIA_CONTROL,
+                isPlayingMedia = item.isPlayingMedia,
+                batteryPercent = IslandRepository.batteryPercent,
+                isCharging = IslandRepository.isCharging,
+                onCollapse = { IslandRepository.mode = IslandMode.COMPACT }
+            )
+            IslandMode.HIDDEN_TEMP -> Unit
+        }
+    }
+}
+
+@Composable
+private fun CompactIslandContent(
+    title: String,
+    progress: Float?,
+    cameraInUse: Boolean,
+    micInUse: Boolean
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = title,
+            color = Color.White,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+
+        if (progress != null) {
+            Spacer(modifier = Modifier.width(8.dp))
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .width(64.dp)
+                    .height(6.dp)
+                    .clip(CircleShape),
+                color = Color(0xFF34C759),
+                trackColor = Color.DarkGray
+            )
+        }
+
+        if (cameraInUse || micInUse) {
+            Spacer(modifier = Modifier.width(6.dp))
+            val dotColor = if (cameraInUse) Color(0xFF34C759) else Color(0xFFFF9500)
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExpandedIslandContent(
+    context: Context,
+    title: String,
+    subtitle: String,
+    progress: Float?,
+    isMedia: Boolean,
+    isPlayingMedia: Boolean,
+    batteryPercent: Int,
+    isCharging: Boolean,
+    onCollapse: () -> Unit
+) {
+    val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = if (isCharging) "⚡ $batteryPercent%" else "$batteryPercent%",
+                color = Color(0xFF34C759),
+                fontSize = 12.sp
+            )
+        }
+
+        Text(
+            text = subtitle,
+            color = Color.LightGray,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+
+        if (progress != null) {
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(CircleShape),
+                color = Color(0xFF34C759),
+                trackColor = Color.DarkGray
+            )
+        }
+
+        if (isMedia) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = { IslandRepository.onSkipPrevious?.invoke() },
+                    modifier = Modifier.weight(1f)
+                ) { Text("Prev", fontSize = 11.sp) }
+
+                Button(
+                    onClick = { IslandRepository.onTogglePlayPause?.invoke() },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(if (isPlayingMedia) "Pause" else "Play", fontSize = 11.sp)
+                }
+
+                Button(
+                    onClick = { IslandRepository.onSkipNext?.invoke() },
+                    modifier = Modifier.weight(1f)
+                ) { Text("Next", fontSize = 11.sp) }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = {
+                    audioManager.adjustStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        AudioManager.ADJUST_LOWER,
+                        0
+                    )
+                },
+                modifier = Modifier.weight(1f)
+            ) { Text("Vol -", fontSize = 11.sp) }
+
+            Button(
+                onClick = {
+                    audioManager.adjustStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        AudioManager.ADJUST_RAISE,
+                        0
+                    )
+                },
+                modifier = Modifier.weight(1f)
+            ) { Text("Vol +", fontSize = 11.sp) }
+
+            Button(
+                onClick = onCollapse,
+                modifier = Modifier.weight(1f)
+            ) { Text("Thu gọn", fontSize = 11.sp) }
+        }
+    }
+}
+
+class MainActivity : ComponentActivity() {
+    private val requestPhoneStatePermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        startIslandServiceIfPermitted()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        setContent {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Cấu hình Dynamic Island - Xiaomi 17 Pro")
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { ensurePhoneStateAndStart() }) {
+                        Text("Bật Island")
+                    }
+
+                    Button(onClick = {
+                        stopService(Intent(this@MainActivity, DynamicIslandService::class.java))
+                    }) {
+                        Text("Tắt Island")
+                    }
+                }
+
+                Button(
+                    onClick = { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Mở cài đặt Truy cập thông báo")
+                }
+
+                Text("Vị trí trên (top): ${IslandRepository.topOffsetDp.toInt()} dp")
+                Slider(
+                    value = IslandRepository.topOffsetDp,
+                    onValueChange = { IslandRepository.topOffsetDp = it },
+                    valueRange = 0f..48f
+                )
+
+                Text("Chiều rộng thu gọn: ${IslandRepository.compactWidthDp.toInt()} dp")
+                Slider(
+                    value = IslandRepository.compactWidthDp,
+                    onValueChange = { IslandRepository.compactWidthDp = it },
+                    valueRange = 96f..200f
+                )
+            }
+        }
+    }
+
+    private fun ensurePhoneStateAndStart() {
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (granted) {
+            startIslandServiceIfPermitted()
+        } else {
+            requestPhoneStatePermission.launch(Manifest.permission.READ_PHONE_STATE)
+        }
+    }
+
+    private fun startIslandServiceIfPermitted() {
+        if (!Settings.canDrawOverlays(this)) {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+            )
+            return
+        }
+        startForegroundService(Intent(this, DynamicIslandService::class.java))
     }
 }
